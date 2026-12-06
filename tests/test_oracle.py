@@ -1,6 +1,7 @@
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 import unittest
+from unittest.mock import patch
 from uuid import uuid4
 
 import pyodbc
@@ -70,6 +71,37 @@ class OracleIntegrationTests(unittest.TestCase):
         current = [ids[row[0]] for row in self.app.inventory(as_of=self.today, expiring=True) if row[0] in ids]
         self.assertEqual(current, [0, 3])
 
+    def test_stock_and_cooking_defaults_use_the_seoul_session(self):
+        cursor = self.connection.cursor()
+        self.assertEqual(cursor.execute('SELECT SESSIONTIMEZONE FROM dual').fetchval(), 'Asia/Seoul')
+        day = cursor.execute('SELECT TRUNC(CURRENT_DATE) FROM dual').fetchval()
+        iid = self.ingredient()
+        lot = self.app.add_inventory(iid, 1, '냉장', expiry=day.date())
+        rid = self.recipe([(iid, 1)])
+        before = cursor.execute('SELECT LOCALTIMESTAMP(0) FROM dual').fetchval()
+        log_id = self.app.add_cook_log(rid, None, 1)
+        after = cursor.execute('SELECT LOCALTIMESTAMP(0) FROM dual').fetchval()
+        [stock] = [row for row in self.app.inventory(expiring=True) if row[0] == lot]
+        self.assertEqual(stock[5], day)
+        [log] = [row for row in self.app.cook_logs(recipe_id=rid) if row[0] == log_id]
+        self.assertTrue(before <= log[3] <= after)
+        self.assertTrue(self.app.check_recipes(1, recipe_id=rid)[0].cookable)
+
+    def test_ten_digit_ids_servings_and_minutes(self):
+        iid = 9_999_999_999
+        self.connection.cursor().execute(
+            'INSERT INTO ingredient (ingredient_id, name, category, base_unit) VALUES (?, ?, ?, ?)',
+            Decimal(iid), self.label, '채소', 'g',
+        )
+        self.app.add_inventory(iid, 1, '실온')
+        rid = self.app.save_recipe('최대 정수', iid, '조리한다.', iid, [(iid, 1)])
+        self.assertEqual(self.app.recipe_detail(rid)[1:3], (iid, iid))
+        self.assertTrue(self.app.check_recipes(iid, recipe_id=rid)[0].cookable)
+        self.app.add_cook_log(rid, None, iid)
+        self.assertEqual(self.app.cook_logs(recipe_id=rid)[0][4], iid)
+        with self.assertRaises(ValidationError):
+            self.app.check_recipes(iid + 1, recipe_id=rid)
+
     def test_invalid_quantity_and_storage(self):
         iid = self.ingredient()
         for value in ('NaN', -1, '1.0001', '10000000'):
@@ -100,6 +132,17 @@ class OracleIntegrationTests(unittest.TestCase):
         self.assertEqual(self.app.recipe_detail(rid)[4][0][2], 1)
         with self.assertRaises(ValidationError):
             self.recipe([(iid, 1)], base=0)
+
+    def test_recipe_write_error_preserves_previous_recipe(self):
+        iid = self.ingredient()
+        other = self.ingredient('밥')
+        rid = self.recipe([(iid, 1)], name='기존 레시피')
+        with patch('pantry._recipe_items', return_value={Decimal(iid): Decimal(2), Decimal(other): Decimal(0)}):
+            with self.assertRaises(pyodbc.IntegrityError):
+                self.recipe([(iid, 2)], name='수정 레시피', recipe_id=rid)
+        name, _, _, _, items = self.app.recipe_detail(rid)
+        self.assertEqual(name, '기존 레시피')
+        self.assertEqual([(row[0], row[2]) for row in items], [(iid, 1)])
 
     def test_ppt_forecast_and_unknown_batches(self):
         kimchi = self.ingredient('김치')
@@ -166,10 +209,10 @@ class OracleIntegrationTests(unittest.TestCase):
         lot = self.stock(iid, 1)
         cursor = self.connection.cursor()
         invalid_sql = [
-            ('UPDATE inventory SET ingredient_id = 0 WHERE inventory_id = ?', [lot]),
-            ('UPDATE inventory SET remaining_qty = -1 WHERE inventory_id = ?', [lot]),
+            ('UPDATE stock SET ingredient_id = 0 WHERE stock_id = ?', [lot]),
+            ('UPDATE stock SET quantity = -1 WHERE stock_id = ?', [lot]),
             ('INSERT INTO recipe_ingredient VALUES (?, ?, 1)', [rid, iid]),
-            ('UPDATE recipe_ingredient SET required_qty = 0 WHERE recipe_id = ?', [rid]),
+            ('UPDATE recipe_ingredient SET required_quantity = 0 WHERE recipe_id = ?', [rid]),
         ]
         for sql, params in invalid_sql:
             with self.subTest(sql=sql), self.assertRaises(pyodbc.IntegrityError):

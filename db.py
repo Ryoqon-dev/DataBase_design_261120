@@ -1,5 +1,6 @@
 """Connection and installation for the local Oracle 10g XE database."""
 
+import codecs
 from contextlib import contextmanager
 import json
 import os
@@ -16,6 +17,7 @@ import pyodbc
 ROOT = Path(__file__).resolve().parent
 SETTINGS = ROOT / '.pantry-db.json'
 SCHEMA = ROOT / 'sql' / 'schema.sql'
+MIGRATION = ROOT / 'sql' / 'migrate_final_design.sql'
 DEMO = ROOT / 'sql' / 'seed.sql'
 APP_USER = 'PANTRY_APP'
 ODBC_DRIVER = 'Oracle in XE'
@@ -23,6 +25,22 @@ ODBC_DRIVER = 'Oracle in XE'
 
 class SetupError(Exception):
     """An installation problem with an actionable error message."""
+
+
+def _decode_xe_metadata(data, errors='strict'):
+    # XE sometimes reports a diagnostic length past the UTF-16 terminator.
+    text = codecs.decode(data, 'utf-16-le', errors='replace')
+    return text.split('\0', 1)[0], len(data)
+
+
+def _xe_metadata_codec(name):
+    if name == 'oracle_xe_metadata':
+        return codecs.CodecInfo(
+            name=name, encode=codecs.utf_16_le_encode, decode=_decode_xe_metadata,
+        )
+
+
+codecs.register(_xe_metadata_codec)
 
 
 def _read_settings():
@@ -50,6 +68,16 @@ def connect():
     connection.setencoding(encoding='utf-8', ctype=pyodbc.SQL_CHAR)
     connection.setdecoding(pyodbc.SQL_CHAR, encoding='utf-8', ctype=pyodbc.SQL_CHAR)
     connection.setdecoding(pyodbc.SQL_WCHAR, encoding='utf-8', ctype=pyodbc.SQL_CHAR)
+    connection.setdecoding(pyodbc.SQL_WMETADATA, encoding='oracle_xe_metadata')
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute("ALTER SESSION SET TIME_ZONE = 'Asia/Seoul'")
+        finally:
+            cursor.close()
+    except pyodbc.Error:
+        connection.close()
+        raise
     return connection
 
 
@@ -119,15 +147,19 @@ def _script_statements(path):
 def _script_cursor(connection):
     # This driver accepts multilingual SQL text in wide mode and binds application text in UTF-8.
     connection.setencoding(encoding='utf-16le', ctype=pyodbc.SQL_WCHAR)
+    cursor = connection.cursor()
     try:
-        yield connection.cursor()
+        yield cursor
     finally:
+        cursor.close()
         connection.setencoding(encoding='utf-8', ctype=pyodbc.SQL_CHAR)
 
 
 def install_schema():
     _create_account()
     with transaction() as connection, _script_cursor(connection) as cursor:
+        for statement in _script_statements(MIGRATION):
+            cursor.execute(statement)
         existing = {
             (object_type.strip(), object_name.strip())
             for object_type, object_name in cursor.execute('SELECT object_type, object_name FROM user_objects')
@@ -136,6 +168,9 @@ def install_schema():
             _, object_type, name, *_ = statement.split(maxsplit=3)
             if (object_type, name.upper()) not in existing:
                 cursor.execute(statement)
+        # The new composite index starts with ingredient_id and replaces this legacy index.
+        if ('INDEX', 'IX_STOCK_INGREDIENT') in existing:
+            cursor.execute('DROP INDEX ix_stock_ingredient')
 
 
 def load_demo(connection):

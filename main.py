@@ -43,9 +43,9 @@ def day(label):
 
 
 def cooking_time():
-    text = ask('조리 일시 YYYY-MM-DD HH:MM 또는 HH:MM:SS [Enter: 현재]')
+    text = ask('조리 일시 YYYY-MM-DD HH:MM 또는 HH:MM:SS (한국 시각) [Enter: 현재]')
     if not text:
-        return datetime.now().replace(microsecond=0)
+        return None
     if not re.fullmatch(r'\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?', text):
         raise ValidationError('조리 일시는 YYYY-MM-DD HH:MM 또는 HH:MM:SS로 입력해 주세요.')
     try:
@@ -72,6 +72,7 @@ def all_ingredients():
     if not rows:
         raise ValidationError('식재료를 먼저 등록해 주세요.')
     display_ingredients(rows)
+    return {int(iid): (name, unit) for iid, name, _, unit in rows}
 
 
 def add_ingredient():
@@ -92,9 +93,13 @@ def change_unit():
 
 
 def add_inventory():
-    all_ingredients()
+    choices = all_ingredients()
+    ingredient_id = number('식재료번호')
+    if ingredient_id not in choices:
+        raise ValidationError(f'식재료 {ingredient_id}번을 찾을 수 없습니다.')
+    name, unit = choices[ingredient_id]
     inventory_id = run(
-        Pantry.add_inventory, number('식재료번호'), ask('남은 양'),
+        Pantry.add_inventory, ingredient_id, ask(f'{name} 남은 양({unit})'),
         ask(f'보관 장소 ({", ".join(STORAGE)})'), day('소비기한 YYYY-MM-DD [Enter: 미입력]'),
     )
     print(f'보유 식재료를 등록했습니다. 보유번호 {inventory_id}')
@@ -137,15 +142,22 @@ def instructions_input():
 
 
 def save_recipe(recipe_id=None):
-    all_ingredients()
+    choices = all_ingredients()
     name = ask('요리명')
     servings = number('기준 인분')
     minutes = number('조리 시간(분)')
     method = instructions_input()
-    items = []
+    items = {}
     while (ingredient_id := number('레시피에 넣을 식재료번호 [Enter: 완료]', optional=True)) is not None:
-        items.append((ingredient_id, ask('기준 인분에 필요한 양')))
-    saved_id = run(Pantry.save_recipe, name, servings, method, minutes, items, recipe_id=recipe_id)
+        if ingredient_id not in choices:
+            print(f'식재료 {ingredient_id}번을 찾을 수 없습니다.')
+            continue
+        if ingredient_id in items:
+            print('이미 추가한 식재료입니다.')
+            continue
+        ingredient, unit = choices[ingredient_id]
+        items[ingredient_id] = ask(f'{ingredient} {servings}인분에 필요한 양({unit})')
+    saved_id = run(Pantry.save_recipe, name, servings, method, minutes, items.items(), recipe_id=recipe_id)
     print(f'레시피를 저장했습니다. 레시피번호 {saved_id}')
 
 
@@ -232,6 +244,13 @@ MENU = {
     '14': ('조리 기록 조회', show_cook_logs),
 }
 
+MENU_SECTIONS = {
+    '1': '식재료',
+    '4': '보유 재고',
+    '8': '레시피와 조리 가능 여부',
+    '13': '조리 기록',
+}
+
 
 def database_message(error):
     details = '\n'.join(str(arg) for arg in error.args).split('\0', 1)[0]
@@ -243,9 +262,19 @@ def database_message(error):
 
 def terminal():
     with transaction() as connection:
-        connection.cursor().execute('SELECT 1 FROM ingredient WHERE 1 = 0')
+        try:
+            connection.cursor().execute('SELECT stock_id FROM stock WHERE 1 = 0')
+        except pyodbc.ProgrammingError as error:
+            if 'ORA-00942' in str(error):
+                raise SetupError('최종 설계의 스키마를 준비하려면 setup.ps1을 실행하세요.') from error
+            raise
     print('자취생 식재료 재고 및 레시피 관리')
-    menu = '\n'.join(f'{key:>2}. {label}' for key, (label, _) in MENU.items()) + '\n 0. 종료'
+    lines = []
+    for key, (label, _) in MENU.items():
+        if key in MENU_SECTIONS:
+            lines.append(f'\n[{MENU_SECTIONS[key]}]')
+        lines.append(f'{key:>2}. {label}')
+    menu = '\n'.join(lines + ['\n 0. 종료'])
     print(menu)
     while (selection := ask('\n메뉴 번호 (? 목록)')) != '0':
         if selection == '?':
