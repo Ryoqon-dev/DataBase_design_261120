@@ -2,7 +2,7 @@
 
 냉장고에 있는 재료로 **원하는 인분을 만들 수 있는지** 확인하는 Python 터미널 프로그램입니다. 같은 식재료도 구입 묶음마다 남은 양과 소비기한을 기록하고, Oracle Database에서 레시피의 필요량과 비교합니다. 선문대학교 컴퓨터공학부 데이터베이스 설계 과제로 개발했습니다.
 
-[최종 설계서 PDF](docs/database-design.pdf) · [최종 설계서 PPTX](docs/database-design.pptx) · [Oracle 스키마](sql/schema.sql)
+[최종 설계서 PDF](docs/database-design.pdf) · [최종 설계서 PPTX](docs/database-design.pptx) · [Oracle 스키마](sql/schema.sql) · [설계·구현 관리 기록](docs/maintenance/2026-12-13-design-audit.md)
 
 ## 조리 가능 여부 예시
 
